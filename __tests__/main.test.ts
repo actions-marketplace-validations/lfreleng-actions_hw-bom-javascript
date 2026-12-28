@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {jest} from '@jest/globals'
+import fs from 'node:fs'
+import os from 'node:os'
 const mockExecSync = jest.fn()
+const mockEmit = jest.fn()
 const mockGetInput = jest.fn(() => '')
 const mockSetOutput = jest.fn()
 const mockSetFailed = jest.fn()
@@ -20,9 +23,25 @@ jest.unstable_mockModule('@actions/core', () => ({
 jest.unstable_mockModule('@actions/github', () => ({
   context: mockGithubContext
 }))
+jest.unstable_mockModule('@opentelemetry/sdk-logs', () => ({
+  LoggerProvider: class {
+    getLogger() {
+      return {emit: mockEmit}
+    }
+  },
+  SimpleLogRecordProcessor: class {}
+}))
 
-const {run, getAwsToken, getInstanceType, runCommand, processDisplay} =
-  await import('../src/main.js')
+const {
+  run,
+  getAwsToken,
+  getInstanceType,
+  runCommand,
+  processDisplay,
+  parseLscpuModelName
+} = await import('../src/main.js')
+const {lscpuX86, lscpuArm64, lscpuArm64Hierarchical} =
+  await import('../__fixtures__/lscpu.js')
 
 // Mock fetch
 const mockFetch = jest.fn() as jest.MockedFunction<typeof fetch>
@@ -159,6 +178,34 @@ describe('GitHub Action Tests', () => {
     })
   })
 
+  describe('parseLscpuModelName', () => {
+    it('should take Model name and skip BIOS Model name on x86_64', () => {
+      expect(parseLscpuModelName(lscpuX86)).toBe(
+        'AMD EPYC 7763 64-Core Processor'
+      )
+    })
+
+    it('should extract the model name on arm64', () => {
+      expect(parseLscpuModelName(lscpuArm64)).toBe('Neoverse-N2')
+    })
+
+    it('should list each core type of an indented heterogeneous CPU', () => {
+      expect(parseLscpuModelName(lscpuArm64Hierarchical)).toBe(
+        'Cortex-A55\nCortex-A78'
+      )
+    })
+
+    it('should report each distinct model name once', () => {
+      expect(
+        parseLscpuModelName('Model name: Neoverse-N2\nModel name: Neoverse-N2')
+      ).toBe('Neoverse-N2')
+    })
+
+    it('should return empty string when no model name is present', () => {
+      expect(parseLscpuModelName('Architecture: x86_64\nModel: 1')).toBe('')
+    })
+  })
+
   describe('run', () => {
     it('should collect and set all outputs successfully', async () => {
       // Mock all the command outputs
@@ -168,6 +215,7 @@ describe('GitHub Action Tests', () => {
         'cat /proc/cpuinfo |grep "model name"|sort -u|cut -d ":" -f2|awk \'{$1=$1};1\'':
           'Intel(R) Xeon(R) CPU',
         "lscpu | grep Vendor | awk '{print $NF}'": 'Intel',
+        'LC_ALL=C lscpu': lscpuX86,
         'getconf _NPROCESSORS_ONLN': '2',
         hostname: 'test-host',
         'sudo lshw -C display': 'vendor: NVIDIA Corporation\nproduct: Tesla T4',
@@ -204,6 +252,10 @@ describe('GitHub Action Tests', () => {
       )
       expect(mockSetOutput).toHaveBeenCalledWith('cpu', 'Intel(R) Xeon(R) CPU')
       expect(mockSetOutput).toHaveBeenCalledWith('cpuVendor', 'Intel')
+      expect(mockSetOutput).toHaveBeenCalledWith(
+        'cpuModel',
+        'AMD EPYC 7763 64-Core Processor'
+      )
       expect(mockSetOutput).toHaveBeenCalledWith('cpuNumProc', '2')
       expect(mockSetOutput).toHaveBeenCalledWith('hostname', 'test-host')
       expect(mockSetOutput).toHaveBeenCalledWith(
@@ -217,6 +269,79 @@ describe('GitHub Action Tests', () => {
       expect(mockSetOutput).toHaveBeenCalledWith('diskUsed', '50G')
       expect(mockSetOutput).toHaveBeenCalledWith('diskFree', '50G')
       expect(mockSetOutput).toHaveBeenCalledWith('workflowRun', '1234567890')
+    })
+    it('should log the BOM to stdout and to OpenTelemetry', async () => {
+      mockExecSync.mockReturnValue(Buffer.from('x'))
+      mockGithubContext.runId = 42
+      const stdout: string[] = []
+      const writeSync = jest
+        .spyOn(fs, 'writeSync')
+        .mockImplementation((fd: number, data: unknown) => {
+          if (fd === 1) stdout.push(String(data))
+          return Buffer.byteLength(String(data))
+        })
+
+      try {
+        await run()
+      } finally {
+        writeSync.mockRestore()
+      }
+
+      const msg = 'Hardware Bill of Materials for Workflow Run 42'
+      const bom = {
+        cloud: 'x',
+        instanceType: 'Unknown Instance Type',
+        uname: 'x',
+        cpu: 'x',
+        cpuVendor: 'x',
+        cpuModel: '',
+        cpuNumProc: 'x',
+        hostname: 'x',
+        gpuVendor: '',
+        gpuModel: '',
+        memTotal: 'x',
+        diskTotal: 'x',
+        diskUsed: 'x',
+        diskFree: 'x'
+      }
+      const primitives = {
+        level: 30,
+        pid: process.pid,
+        hostname: os.hostname(),
+        name: 'github-actions-hw-bom',
+        msg
+      }
+
+      // stdout is written synchronously, as one JSON line per record
+      const lines = stdout.join('').split('\n').filter(Boolean)
+      expect(lines).toHaveLength(1)
+      const record = JSON.parse(lines[0])
+      expect(record).toEqual({
+        ...primitives,
+        time: expect.any(Number),
+        42: bom
+      })
+
+      // OpenTelemetry gets the primitive fields only: the nested BOM
+      // object and `time` are dropped, and nothing else is added
+      expect(mockEmit).toHaveBeenCalledTimes(1)
+      expect(mockEmit).toHaveBeenCalledWith({
+        severityText: 'INFO',
+        body: msg,
+        attributes: primitives
+      })
+    })
+    it('should report a failed lscpu rather than an empty cpuModel', async () => {
+      mockExecSync.mockImplementation(() => {
+        throw new Error('Command failed')
+      })
+
+      await run()
+
+      expect(mockSetOutput).toHaveBeenCalledWith(
+        'cpuModel',
+        'Error executing command'
+      )
     })
     it('should handle errors and set failed status', async () => {
       mockSetOutput.mockImplementation(() => {

@@ -27,8 +27,8 @@ on:
   pull_request:
     branches: [main]
 
-# Least-privilege default for all jobs; both jobs only read the
-# repository contents (checkout). Individual jobs override as needed.
+# Least-privilege default for all jobs; none needs more than read access
+# to the repository contents. Individual jobs override as needed.
 concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}"
   cancel-in-progress: true
@@ -40,9 +40,10 @@ jobs:
   test-job:
     name: Test hw-bom GitHub Action TypeScript 🧪
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
           disable-sudo: true
@@ -58,7 +59,7 @@ jobs:
           persist-credentials: false
 
       - name: Use Node 24.x
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.x'
 
@@ -67,12 +68,68 @@ jobs:
 
       - name: Test and build
         run: npm run check-all
+
+  test-node-26:
+    name: Test hw-bom GitHub Action TypeScript on Node.js 26 🧪
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+          disable-sudo: true
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            registry.npmjs.org:443
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Use Node 26.x
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.x'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test and build
+        run: npm run check-all
+
+  # GitHub runs this action straight from the repository, so dist/ has to
+  # be committed. That makes it possible for the bundle to drift from src/,
+  # and a reviewer reading the diff would see the sources change while the
+  # code that actually runs did not. The reusable workflow rebuilds and
+  # compares; on a Dependabot pull request it also commits the rebuilt
+  # bundle through the GitHub App, since Dependabot never runs the build.
+  # The check reports as 'Bundle / Committed bundle matches sources 📦'.
+  bundle:
+    name: Bundle
+    permissions:
+      contents: read
+    # yamllint disable-line rule:line-length
+    uses: lfreleng-actions/node-workflows/.github/workflows/bundle-check.yaml@d9ffa0831cba65261c350cc2b829532b881f7def  # v0.16.1
+    with:
+      node_version: '24.x'
+      build_script: build
+      bundle_path: dist
+      app_client_id: ${{ vars.LF_RELENG_BOT_CLIENT_ID }}
+    secrets:
+      # Runs Dependabot triggers read this from Dependabot secrets
+      APP_PRIVATE_KEY: ${{ secrets.LF_RELENG_BOT_PRIVATE_KEY }}
+
   dogfood:
     name: Run hw-bom GitHub Action on this repository 🐶🍖
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
           disable-sudo: true
@@ -83,23 +140,17 @@ jobs:
             registry.npmjs.org:443
             api.honeycomb.io:443
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Use Node 24.x
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '24.x'
-
-      - name: Install dependencies
-        run: npm ci
       - name: Collect Hardware Information 🔎
         env:
           OTEL_EXPORTER_OTLP_ENDPOINT: "https://api.honeycomb.io"
           OTEL_EXPORTER_OTLP_HEADERS:
             "x-honeycomb-team=${{ secrets.HONEYCOMB_API_KEY }}"
         id: hw-info
-        uses: ./
+        # The self-repository form loads the action from the runner's own
+        # copy of it, as an external caller would. There is no checkout or
+        # npm ci in this job, so the step also proves dist/ is
+        # self-contained.
+        uses: $/
         with:
           otel_service_name: lfreleng-actions-hw-bom-javascript
           otel_exporter_otlp_headers:
@@ -113,6 +164,7 @@ jobs:
           echo "Workflow RunID: ${STEPS_HW_INFO_OUTPUTS_WORKFLOWRUN}"
           echo "CPU: ${STEPS_HW_INFO_OUTPUTS_CPU}"
           echo "CPU Vendor: ${STEPS_HW_INFO_OUTPUTS_CPUVENDOR}"
+          echo "CPU Model: ${STEPS_HW_INFO_OUTPUTS_CPUMODEL}"
           echo "CPU Cores: ${STEPS_HW_INFO_OUTPUTS_CPUNUMPROC}"
           echo "GPU Vendor: ${STEPS_HW_INFO_OUTPUTS_GPUVENDOR}"
           echo "GPU Model: ${STEPS_HW_INFO_OUTPUTS_GPUMODEL}"
@@ -126,6 +178,7 @@ jobs:
           STEPS_HW_INFO_OUTPUTS_WORKFLOWRUN: ${{ steps.hw-info.outputs.workflowRun }}
           STEPS_HW_INFO_OUTPUTS_CPU: ${{ steps.hw-info.outputs.cpu }}
           STEPS_HW_INFO_OUTPUTS_CPUVENDOR: ${{ steps.hw-info.outputs.cpuVendor }}
+          STEPS_HW_INFO_OUTPUTS_CPUMODEL: ${{ steps.hw-info.outputs.cpuModel }}
           STEPS_HW_INFO_OUTPUTS_CPUNUMPROC: ${{ steps.hw-info.outputs.cpuNumProc }}
           STEPS_HW_INFO_OUTPUTS_GPUVENDOR: ${{ steps.hw-info.outputs.gpuVendor }}
           STEPS_HW_INFO_OUTPUTS_GPUMODEL: ${{ steps.hw-info.outputs.gpuModel }}
